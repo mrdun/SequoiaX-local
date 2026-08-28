@@ -27,6 +27,9 @@ from sequoia_x.strategy.turtle_trade import TurtleTradeStrategy
 from sequoia_x.strategy.uptrend_limit_down import UptrendLimitDownStrategy
 from sequoia_x.strategy.rps_breakout import RpsBreakoutStrategy
 from sequoia_x.strategy.private_placement import PrivatePlacementStrategy
+from sequoia_x.strategy.ma_macd import MaMacdStrategy
+from sequoia_x.strategy.bb_squeeze import BollingerSqueezeStrategy
+from sequoia_x.strategy.rounding_bottom import RoundingBottomStrategy
 
 
 def main() -> None:
@@ -57,9 +60,18 @@ def main() -> None:
             logger.info("Sequoia-X V2 回填模式运行完成")
             return
 
-        # ── 日常模式：单次 API 补今天 + 策略 + 推送 ──
+        # ── 交易日判断：周末/法定假日不拉取、不推送 ──
+        if not engine.is_trading_day():
+            logger.info("今日非交易日（周末/法定假日），跳过数据同步与推送")
+            logger.info("Sequoia-X V2 运行完成")
+            return
+
+        # ── 日常模式：baostock 补最新交易日，失败则 fallback 同花顺快照 ──
         logger.info("开始拉取最新快照...")
         count = engine.sync_today_bulk()
+        if count == 0:
+            logger.warning("baostock 增量同步无数据，尝试同花顺 fallback...")
+            count = engine.sync_today_hithink()
         logger.info(f"快照同步完成，写入 {count} 只股票")
 
         # 4. 策略列表（新增策略在此追加即可）
@@ -71,17 +83,27 @@ def main() -> None:
             UptrendLimitDownStrategy(engine=engine, settings=settings),
             RpsBreakoutStrategy(engine=engine, settings=settings),
             PrivatePlacementStrategy(engine=engine, settings=settings),
+            MaMacdStrategy(engine=engine, settings=settings),
+            BollingerSqueezeStrategy(engine=engine, settings=settings),
+            RoundingBottomStrategy(engine=engine, settings=settings),
         ]
 
         notifier = FeishuNotifier(settings)
 
-        # 5. 遍历策略，有结果则推送至对应机器人
+        # 5. 遍历策略：结果写入 selection_history 表（供看板读取）+ 推送飞书
+        from datetime import datetime as _dt
+
+        all_selections: list[tuple] = []
         for strategy in strategies:
             strategy_name = type(strategy).__name__
             logger.info(f"执行策略：{strategy_name}")
 
             selected: list[str] = strategy.run()
             logger.info(f"{strategy_name} 选出 {len(selected)} 只股票")
+
+            today = date.today().strftime("%Y-%m-%d")
+            for rank, sym in enumerate(selected, 1):
+                all_selections.append((today, strategy_name, sym, rank, _dt.now().isoformat(timespec="seconds")))
 
             if selected:
                 notifier.send(
@@ -91,6 +113,31 @@ def main() -> None:
                 )
             else:
                 logger.info(f"{strategy_name} 无选股结果，跳过推送")
+
+        # 6. 持久化选股历史（SQLite 同库新表，看板直接读）
+        if all_selections:
+            import sqlite3 as _sq
+
+            with _sq.connect(engine.db_path) as _conn:
+                _conn.execute(
+                    """CREATE TABLE IF NOT EXISTS selection_history (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        trade_date TEXT NOT NULL,
+                        strategy TEXT NOT NULL,
+                        symbol TEXT NOT NULL,
+                        rank INTEGER NOT NULL,
+                        created_at TEXT NOT NULL,
+                        UNIQUE(trade_date, strategy, symbol)
+                    )"""
+                )
+                _conn.executemany(
+                    "INSERT OR REPLACE INTO selection_history "
+                    "(trade_date, strategy, symbol, rank, created_at) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    all_selections,
+                )
+                _conn.commit()
+            logger.info(f"选股历史已写入: {len(all_selections)} 条")
 
     except Exception:
         try:
