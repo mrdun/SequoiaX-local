@@ -123,6 +123,7 @@ class FeishuNotifier:
                 data=json.dumps(payload),
                 headers={"Content-Type": "application/json"},
                 timeout=10,
+                proxies={"http": None, "https": None},  # 直连：系统代理(如127.0.0.1:7890)未运行时会导致推送全灭
             )
             # 解析飞书真正的返回体
             resp_json = resp.json()
